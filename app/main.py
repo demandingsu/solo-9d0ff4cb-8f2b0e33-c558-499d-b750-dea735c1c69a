@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import os
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Iterator, Literal, Sequence
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from .model import Annotation, InputError, Lineup, solve, MAX_BALLS
-from .storage import Store
+from .storage import (
+    STATE_CLEAN,
+    STATE_PENDING_MIGRATION,
+    STATE_PENDING_RECOMPUTE,
+    Store,
+    same_conclusion,
+)
 
 DEFAULT_DB = os.getenv("VOLLEY_DB", str(Path(__file__).resolve().parent.parent / "data" / "volley.db"))
+
+
+class RecoveryError(RuntimeError):
+    """某局中断恢复（或旧库迁移核算）失败：状态保留，下次访问可重试。"""
 
 
 # --------------------------------------------------------------------------
@@ -168,30 +180,82 @@ def _build_view(match: dict) -> MatchView:
     )
 
 
-def _resolved_annotations(store: Store, match_id: int) -> tuple[Lineup, list[Annotation]]:
-    match = store.get_match(match_id)
-    if match is None:
-        raise HTTPException(status_code=404, detail="比赛不存在")
+def _compute_result(match: dict) -> dict:
+    """按局内已落库的名单、比分、记分表与标注重新求解。"""
     try:
         lineup = Lineup.build(match["roster_a"], match["roster_b"], match["first_server"])
         anns = [Annotation(a["ball"], a["team"], a["player"]) for a in match["annotations"]]
-    except InputError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return lineup, anns
+        result = solve(
+            lineup,
+            match["final_score"]["a"],
+            match["final_score"]["b"],
+            match["winners"],
+            anns,
+        )
+    except InputError as exc:  # 理论上不该发生：落库数据都经过校验
+        raise RecoveryError(f"局 {match['id']} 恢复重算失败：{exc}") from exc
+    return result.to_dict()
 
 
-def _resolve_and_save(store: Store, match_id: int) -> MatchView:
-    match = store.get_match(match_id)
-    if match is None:
-        raise HTTPException(status_code=404, detail="比赛不存在")
-    lineup, anns = _resolved_annotations(store, match_id)
-    result = _run_solve(
-        lineup, match["final_score"]["a"], match["final_score"]["b"], match["winners"], anns
-    )
-    store.save_result(match_id, result)
-    updated = store.get_match(match_id)
-    assert updated is not None
-    return _build_view(updated)
+class RecoveryService:
+    """按局惰性恢复：任何读取或改标注前，先补完该局中断的重算/旧库迁移。"""
+
+    def __init__(self, store: Store):
+        self._store = store
+        self._locks: dict[int, threading.RLock] = {}
+        self._locks_guard = threading.Lock()
+
+    @contextmanager
+    def lock_match(self, match_id: int) -> Iterator[None]:
+        with self._locks_guard:
+            lock = self._locks.setdefault(match_id, threading.RLock())
+        with lock:
+            yield
+
+    def ensure_recovered(self, match_id: int) -> None:
+        """恢复指定局：已同步则立即返回；恢复失败抛 RecoveryError，状态保留可重试。"""
+        with self.lock_match(match_id):
+            state = self._store.recompute_state_of(match_id)
+            if state is None:
+                raise HTTPException(status_code=404, detail="比赛不存在")
+            if state == STATE_CLEAN:
+                return
+            match = self._store.get_match(match_id)
+            if match is None:
+                raise HTTPException(status_code=404, detail="比赛不存在")
+            try:
+                result = _compute_result(match)
+            except RecoveryError:
+                raise
+            except Exception as exc:  # 求解器/存储异常都不能吞掉待恢复状态
+                raise RecoveryError(
+                    f"局 {match_id} 的中断恢复出错，请稍后重试：{exc}"
+                ) from exc
+            if state == STATE_PENDING_MIGRATION:
+                # 旧库迁移：按原求解规则核算，仅核心结论确有出入才更新结果与版号
+                changed = not same_conclusion(result, match["result"])
+                committed = self._store.commit_recompute(
+                    match_id,
+                    result,
+                    expected_state=STATE_PENDING_MIGRATION,
+                    conclusion_changed=changed,
+                )
+            else:
+                # 中断补算：哪怕结论与旧分类相同，也要记本轮历史并推进版号
+                committed = self._store.commit_recompute(
+                    match_id,
+                    result,
+                    expected_state=STATE_PENDING_RECOMPUTE,
+                    conclusion_changed=True,
+                )
+            if not committed:
+                # 并发下已被其他请求恢复：以库中状态为准，本轮不重复记账
+                return
+
+    def ensure_all_recovered(self) -> None:
+        """列表接口用：逐局恢复，任一局失败即明确报错（不返回新标注配旧分类的数据）。"""
+        for match_id in self._store.pending_match_ids():
+            self.ensure_recovered(match_id)
 
 
 def _validate_annotation_payload(
@@ -209,6 +273,7 @@ def _validate_annotation_payload(
 def create_app(db_path: str | None = None) -> FastAPI:
     store = Store(db_path or DEFAULT_DB)
     store.init()
+    recovery = RecoveryService(store)
 
     app = FastAPI(
         title="排球训练赛单局记分勘误",
@@ -220,9 +285,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "返回 `infeasible` 并标记 `old_sheet_valid=false`（原记分表失效）。\n\n"
             "规则：接发队得分 → 该队轮转一位、得分者发球；发球队得分 → 原人继续发球。"
         ),
-        version="1.0.0",
+        version="1.1.0",
     )
     app.state.store = store
+    app.state.recovery = recovery
+
+    @app.exception_handler(RecoveryError)
+    def _on_recovery_error(_request: Request, exc: RecoveryError) -> JSONResponse:
+        # 本局恢复出错：待重算状态保留在库中，下次访问会重新尝试
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
 
     @app.get("/health", tags=["运维"], summary="健康检查")
     def health() -> dict:
@@ -265,6 +336,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         summary="列出全部比赛及最近一次勘误结果",
     )
     def list_matches() -> list[MatchView]:
+        # 先把所有中断的重算/旧库迁移补完，避免列表返回「新标注 + 旧分类」
+        recovery.ensure_all_recovered()
         matches = store.list_matches()
         return [
             _build_view(store.get_match(m["id"]))  # type: ignore[arg-type]
@@ -278,10 +351,32 @@ def create_app(db_path: str | None = None) -> FastAPI:
         summary="查看比赛与逐球分类",
     )
     def get_match(match_id: int) -> MatchView:
+        recovery.ensure_recovered(match_id)
         match = store.get_match(match_id)
         if match is None:
             raise HTTPException(status_code=404, detail="比赛不存在")
         return _build_view(match)
+
+    def _recompute_after_annotation(match_id: int) -> MatchView:
+        """标注已先落库并置为待重算：在调用方持有的局锁内完成重算并条件提交。"""
+        state = store.recompute_state_of(match_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="比赛不存在")
+        match = store.get_match(match_id)
+        assert match is not None
+        result = _compute_result(match)
+        if state == STATE_PENDING_RECOMPUTE:
+            # 条件提交：若其他进程已抢先恢复则返回 False，本轮不重复记账
+            store.commit_recompute(
+                match_id,
+                result,
+                expected_state=STATE_PENDING_RECOMPUTE,
+                conclusion_changed=True,
+            )
+        # 无论是否本进程提交，库中此刻都已是与已存标注一致的最新结果
+        updated = store.get_match(match_id)
+        assert updated is not None
+        return _build_view(updated)
 
     @app.post(
         "/matches/{match_id}/annotations",
@@ -290,18 +385,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
         summary="补录或更正一条录像标注并重算",
     )
     def upsert_annotation(match_id: int, body: AnnotationIn) -> MatchView:
-        match = store.get_match(match_id)
-        if match is None:
-            raise HTTPException(status_code=404, detail="比赛不存在")
-        lineup, _ = _resolved_annotations(store, match_id)
-        _validate_annotation_payload(
-            lineup, body.ball, body.team, body.player, match["ball_count"]
-        )
-        store.upsert_annotation(
-            match_id, ball=body.ball, team=body.team, player=body.player
-        )
-        # 先落库再重算：即使新标注导致无解，标注也会保留
-        return _resolve_and_save(store, match_id)
+        with recovery.lock_match(match_id):
+            # 改标注前先恢复涉及的局（旧库迁移或上一轮中断）
+            recovery.ensure_recovered(match_id)
+            match = store.get_match(match_id)
+            if match is None:
+                raise HTTPException(status_code=404, detail="比赛不存在")
+            try:
+                lineup = Lineup.build(
+                    match["roster_a"], match["roster_b"], match["first_server"]
+                )
+            except InputError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            _validate_annotation_payload(
+                lineup, body.ball, body.team, body.player, match["ball_count"]
+            )
+            # 先落库（同事务置待重算）再重算：即使中途退出，重启后也能凭标注补算
+            store.upsert_annotation(
+                match_id, ball=body.ball, team=body.team, player=body.player
+            )
+            return _recompute_after_annotation(match_id)
 
     @app.delete(
         "/matches/{match_id}/annotations/{ball}",
@@ -310,12 +413,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
         summary="删除一条录像标注并重算",
     )
     def delete_annotation(match_id: int, ball: int) -> MatchView:
-        match = store.get_match(match_id)
-        if match is None:
-            raise HTTPException(status_code=404, detail="比赛不存在")
-        if not store.delete_annotation(match_id, ball):
-            raise HTTPException(status_code=404, detail=f"球 {ball} 没有标注")
-        return _resolve_and_save(store, match_id)
+        with recovery.lock_match(match_id):
+            recovery.ensure_recovered(match_id)
+            match = store.get_match(match_id)
+            if match is None:
+                raise HTTPException(status_code=404, detail="比赛不存在")
+            if not store.delete_annotation(match_id, ball):
+                raise HTTPException(status_code=404, detail=f"球 {ball} 没有标注")
+            return _recompute_after_annotation(match_id)
 
     @app.post(
         "/matches/{match_id}/solve",
@@ -324,7 +429,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
         summary="按当前落库数据强制重算",
     )
     def re_solve(match_id: int) -> MatchView:
-        return _resolve_and_save(store, match_id)
+        with recovery.lock_match(match_id):
+            recovery.ensure_recovered(match_id)
+            match = store.get_match(match_id)
+            if match is None:
+                raise HTTPException(status_code=404, detail="比赛不存在")
+            result = _compute_result(match)
+            store.force_save_result(match_id, result)
+            updated = store.get_match(match_id)
+            assert updated is not None
+            return _build_view(updated)
 
     @app.get(
         "/matches/{match_id}/runs",
@@ -332,6 +446,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         summary="勘误历史（每次重算的摘要）",
     )
     def runs(match_id: int) -> list[dict]:
+        # 查历史前先恢复：中断的那一轮历史要在恢复时补齐后再展示
+        recovery.ensure_recovered(match_id)
         if store.get_match(match_id) is None:
             raise HTTPException(status_code=404, detail="比赛不存在")
         return store.solve_runs(match_id)
