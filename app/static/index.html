@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>排球单局记分勘误</title>
+<style>
+  :root { --bg:#0f1419; --panel:#1a222c; --line:#2c3a4a; --txt:#e6edf3; --muted:#94a3b8;
+          --must:#ff6b6b; --may:#f5b642; --none:#4ade80; --accent:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:20px 24px; border-bottom:1px solid var(--line); display:flex; gap:16px;
+           align-items:baseline; flex-wrap:wrap; }
+  h1 { font-size:20px; margin:0; }
+  header a { color:var(--accent); text-decoration:none; }
+  main { padding:24px; display:grid; gap:24px; grid-template-columns:minmax(320px,420px) 1fr;
+         align-items:start; }
+  @media (max-width:900px){ main{ grid-template-columns:1fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input, textarea, select, button { font:inherit; width:100%; border-radius:7px;
+         border:1px solid var(--line); background:#111821; color:var(--txt); padding:8px 10px; }
+  textarea { min-height:64px; resize:vertical; font-family:ui-monospace,monospace; }
+  button { cursor:pointer; background:var(--accent); border-color:var(--accent);
+           color:#04121f; font-weight:600; margin-top:14px; }
+  button.secondary { background:#22303d; border-color:var(--line); color:var(--txt); }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+  .result-head { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .badge { padding:3px 9px; border-radius:99px; font-size:12px; font-weight:700; }
+  .badge.ok { background:rgba(74,222,128,.15); color:var(--none); }
+  .badge.bad { background:rgba(255,107,107,.15); color:var(--must); }
+  .legend { display:flex; gap:14px; font-size:12px; color:var(--muted); margin:10px 0; flex-wrap:wrap; }
+  .legend span::before { content:""; display:inline-block; width:9px; height:9px; border-radius:2px;
+           margin-right:5px; vertical-align:middle; background:var(--c); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:8px; margin-top:12px; }
+  .ball { border:1px solid var(--line); border-left:4px solid var(--c); border-radius:7px;
+          padding:7px 9px; background:#111821; font-size:12px; }
+  .ball b { display:block; font-size:13px; color:var(--txt); }
+  .ball .muted { color:var(--muted); }
+  .ball.must_change { --c:var(--must); }
+  .ball.may_change  { --c:var(--may); }
+  .ball.no_change   { --c:var(--none); }
+  .ball.unknown     { --c:var(--muted); }
+  .ann-row { display:flex; gap:8px; align-items:center; margin-top:6px; }
+  .ann-row input { flex:1; }
+  .ann-row button { width:auto; margin:0; padding:3px 8px; font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  td,th { border-bottom:1px solid var(--line); padding:4px 6px; text-align:left; }
+  pre { background:#0b1117; border:1px solid var(--line); border-radius:7px; padding:10px;
+        overflow:auto; font-size:11px; max-height:260px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>排球单局记分勘误</h1>
+  <span class="hint">交互演示页 · 完整 API 见 <a href="/docs">/docs</a></span>
+</header>
+<main>
+  <section>
+    <h2>录入新单局</h2>
+    <label>比赛名称</label><input id="name" value="训练赛单局">
+    <div class="row">
+      <div><label>A 队名</label><input id="ta" value="红队"></div>
+      <div><label>B 队名</label><input id="tb" value="蓝队"></div>
+    </div>
+    <label>A 队轮转名单（6 人，逗号分隔，从首发顺序起）</label>
+    <input id="ra" value="a1, a2, a3, a4, a5, a6">
+    <label>B 队轮转名单（6 人）</label>
+    <input id="rb" value="b1, b2, b3, b4, b5, b6">
+    <div class="row">
+      <div><label>首发队</label><select id="fs"><option>A</option><option>B</option></select></div>
+      <div><label>球数</label><input id="nb" type="number" value="10" min="1" max="60"></div>
+    </div>
+    <div class="row">
+      <div><label>A 终局得分</label><input id="fa" type="number" value="6"></div>
+      <div><label>B 终局得分</label><input id="fb" type="number" value="4"></div>
+    </div>
+    <label>记分表逐球得分方（A/B 串联，如 AABBAABBAB）</label>
+    <input id="winners" value="AABBAABBAB">
+    <label>录像标注（JSON 数组；可留空）</label>
+    <textarea id="anns" placeholder='[{"ball":3,"team":"B","player":"b1"}]'></textarea>
+    <div class="hint">球数与得分之和会互相校验；标注的球员必须在该队名单里。</div>
+    <button id="create">保存并勘误</button>
+    <button id="demo" class="secondary">载入并列最优示例</button>
+    <button id="demosolve" class="secondary">载入无解示例</button>
+  </section>
+
+  <section id="detail" hidden>
+    <h2 id="dtitle">—</h2>
+    <div class="result-head">
+      <span id="dstatus" class="badge"></span>
+      <span id="dsummary" class="hint"></span>
+    </div>
+    <div class="legend">
+      <span style="--c:var(--must)">必改</span>
+      <span style="--c:var(--may)">可能要改</span>
+      <span style="--c:var(--none)">无需改</span>
+    </div>
+    <div id="dballs" class="grid"></div>
+    <h2 style="margin-top:20px">补录 / 更正录像标注</h2>
+    <div class="row">
+      <div><label>球号</label><input id="aball" type="number" min="1"></div>
+      <div><label>发球方</label><select id="ateam"><option>A</option><option>B</option></select></div>
+    </div>
+    <label>发球人</label><input id="aplayer" placeholder="须在该队名单中">
+    <button id="annsave">保存标注并重算</button>
+    <div class="hint">无解时也会保留这条标注，并标记原表失效。</div>
+    <h2 style="margin-top:20px">勘误历史</h2>
+    <table><thead><tr><th>#</th><th>时间</th><th>状态</th><th>最少改动</th></tr></thead>
+      <tbody id="druns"></tbody></table>
+    <h2 style="margin-top:20px">最近一次原始返回</h2>
+    <pre id="djson"></pre>
+  </section>
+</main>
+<script>
+let currentId = null;
+const $ = id => document.getElementById(id);
+const splitRoster = s => s.split(/[,，]/).map(x => x.trim()).filter(Boolean);
+
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({headers:{"Content-Type":"application/json"}}, opts));
+  const body = await r.json().catch(() => ({detail:"非 JSON 响应"}));
+  if (!r.ok) throw new Error(body.detail ? JSON.stringify(body.detail) : r.statusText);
+  return body;
+}
+
+function render(match) {
+  currentId = match.id;
+  $("detail").hidden = false;
+  $("dtitle").textContent = `#${match.id} ${match.name} · ${match.team_a_name} vs ${match.team_b_name} · ${match.final_score.a}:${match.final_score.b}`;
+  const res = match.result;
+  $("dstatus").textContent = res.status === "ok" ? `可行 · 最少改 ${res.min_changes} 球` : "无解 · 原表失效";
+  $("dstatus").className = "badge " + (res.status === "ok" ? "ok" : "bad");
+  $("dsummary").textContent = res.message;
+  $("aball").max = match.ball_count;
+  const box = $("dballs"); box.innerHTML = "";
+  for (const b of match.balls) {
+    const div = document.createElement("div");
+    const cat = res.status !== "ok" ? "unknown" : b.category;
+    div.className = "ball " + cat;
+    const label = {must_change:"必改", may_change:"可能要改", no_change:"无需改", unknown:"待定"}[cat];
+    const ann = b.annotation ? `标注 ${b.annotation.team}:${b.annotation.player}` : "无标注";
+    div.innerHTML = `<b>球 ${b.ball} <span class="muted">${label}</span></b>
+      <div>表: ${b.sheet_winner}${b.solver_winner ? ` → 方案: ${b.solver_winner}` : ""}</div>
+      <div class="muted">发球 ${b.server ? `${b.server} (${b.server_team} 轮转${b.server_rotation+1})` : "—"}</div>
+      <div class="muted">${ann}</div>`;
+    box.appendChild(div);
+  }
+  $("djson").textContent = JSON.stringify(match, null, 2);
+  api(`/matches/${match.id}/runs`).then(rows => {
+    $("druns").innerHTML = rows.map(r => `<tr><td>${r.id}</td><td>${r.solved_at}</td>
+      <td>${r.status}</td><td>${r.min_changes ?? "—"}</td></tr>`).join("");
+  }).catch(()=>{});
+}
+
+$("create").onclick = async () => {
+  try {
+    const winners = $("winners").value.replace(/[^ABab]/g,"").toUpperCase().split("");
+    const anns = $("anns").value.trim() ? JSON.parse($("anns").value) : [];
+    const body = {
+      name: $("name").value, team_a_name: $("ta").value, team_b_name: $("tb").value,
+      roster_a: splitRoster($("ra").value), roster_b: splitRoster($("rb").value),
+      first_server: $("fs").value, final_a: +$("fa").value, final_b: +$("fb").value,
+      sheet_winners: winners, annotations: anns
+    };
+    render(await api("/matches", {method:"POST", body:JSON.stringify(body)}));
+  } catch (e) { alert("录入失败：" + e.message); }
+};
+
+$("annsave").onclick = async () => {
+  if (!currentId) return alert("先录入或选择一局");
+  try {
+    render(await api(`/matches/${currentId}/annotations`, {
+      method:"POST", body:JSON.stringify({ball:+$("aball").value, team:$("ateam").value,
+        player:$("aplayer").value})}));
+  } catch (e) { alert("补录失败：" + e.message); }
+};
+
+$("demo").onclick = () => {
+  $("name").value = "并列最优示例"; $("nb").value = 10;
+  $("fa").value = 6; $("fb").value = 4; $("fs").value = "A";
+  $("winners").value = "AABBAABBAB"; $("anns").value = "";
+};
+$("demosolve").onclick = () => {
+  $("name").value = "无解示例"; $("nb").value = 10;
+  $("fa").value = 6; $("fb").value = 4; $("fs").value = "B";
+  $("winners").value = "AABBAABBAB";
+  $("anns").value = '[{"ball":1,"team":"A","player":"a1"}]';
+};
+</script>
+</body>
+</html>
